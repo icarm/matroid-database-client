@@ -1,0 +1,413 @@
+//! Shared building blocks for the matroid-iterator binaries.
+//!
+//! The pipeline pulls every chunk of the matroid enumeration through two
+//! concurrent stages connected by a bounded mpsc channel:
+//!   A. download (N concurrent HTTP fetches, ordered)
+//!   B. streaming xz-decompress + sz-decode (blocking worker), emitting
+//!      fixed-size [`MatroidBatch`] items.
+//!
+//! Streaming the xz output directly into the sz decoder avoids ever holding
+//! a whole source chunk's matroid lines in memory — source chunks deep in
+//! the dataset can contain hundreds of millions of matroids.
+
+use anyhow::{anyhow, Context, Result};
+use futures::stream::{self, StreamExt};
+use serde::Deserialize;
+use std::io::{Read, Write};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+pub const BASE_URL: &str = "https://matroid-enumeration.icarm.workers.dev";
+pub const PREFIX: &str = "n10r05";
+pub const USER_AGENT: &str = "matroid-iterator/0.1 (rust)";
+/// C(10, 5) — every matroid line is this many '0'/'*' characters.
+pub const LINE_LEN: usize = 252;
+/// Default number of matroids per pipeline batch.
+pub const DEFAULT_BATCH_SIZE: usize = 16_384;
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct ChunkMeta {
+    pub chunk_id: u32,
+    pub hash: String,
+    pub matroid_count: u64,
+}
+
+pub fn make_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().user_agent(USER_AGENT).build()?)
+}
+
+pub async fn load_metadata(client: &reqwest::Client) -> Result<Vec<ChunkMeta>> {
+    let mut meta: Vec<ChunkMeta> = client
+        .get(format!("{BASE_URL}/metadata.json"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    meta.sort_by_key(|c| c.chunk_id);
+    Ok(meta)
+}
+
+pub async fn download(client: &reqwest::Client, chunk: &ChunkMeta) -> Result<Vec<u8>> {
+    let url = format!(
+        "{}/objects/{}/{:06}-{}",
+        BASE_URL, PREFIX, chunk.chunk_id, chunk.hash
+    );
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?
+        .error_for_status()
+        .with_context(|| format!("status from {url}"))?;
+    let bytes = resp
+        .bytes()
+        .await
+        .with_context(|| format!("body from {url}"))?;
+    Ok(bytes.to_vec())
+}
+
+pub fn bits_for(mut max_val: u32) -> u32 {
+    if max_val == 0 {
+        return 1;
+    }
+    let mut b = 0u32;
+    while max_val > 0 {
+        b += 1;
+        max_val >>= 1;
+    }
+    b
+}
+
+/// A bit reader over any [`Read`] source. The first byte is consumed lazily on
+/// the first `read_bits` call. Wrap the source in a `BufReader` for speed —
+/// every byte triggers a separate `read_exact` call.
+pub struct StreamingBitReader<R> {
+    reader: R,
+    buf: u8,
+    bit_pos: i32,
+}
+
+impl<R: Read> StreamingBitReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self { reader, buf: 0, bit_pos: -1 }
+    }
+
+    #[inline]
+    pub fn read_bits(&mut self, n: u32) -> std::io::Result<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            if self.bit_pos < 0 {
+                let mut b = [0u8; 1];
+                self.reader.read_exact(&mut b)?;
+                self.buf = b[0];
+                self.bit_pos = 7;
+            }
+            v = (v << 1) | (((self.buf >> self.bit_pos) as u32) & 1);
+            self.bit_pos -= 1;
+        }
+        Ok(v)
+    }
+}
+
+/// A (sub-)chunk of decoded matroids.
+///
+/// `data` holds `count * line_len` bytes — each `line_len`-byte slice is one
+/// matroid string of `0`/`*` characters with no separators.
+pub struct MatroidBatch {
+    pub line_len: usize,
+    pub count: u32,
+    pub data: Vec<u8>,
+}
+
+impl MatroidBatch {
+    /// Slice of the `i`'th matroid line (no newline).
+    pub fn line(&self, i: usize) -> &[u8] {
+        let start = i * self.line_len;
+        &self.data[start..start + self.line_len]
+    }
+}
+
+/// Stream xz-decompression and sz-decoding together, calling `emit` once per
+/// batch of up to `batch_size` matroids. Return `false` from `emit` to stop
+/// decoding cleanly (e.g., downstream channel closed).
+pub fn decode_xz_sz_streaming<F>(
+    xz_bytes: &[u8],
+    batch_size: usize,
+    mut emit: F,
+) -> Result<()>
+where
+    F: FnMut(MatroidBatch) -> bool,
+{
+    let decoder = xz2::read::XzDecoder::new(xz_bytes);
+    let mut reader = std::io::BufReader::with_capacity(1 << 16, decoder);
+
+    let mut hdr = [0u8; 12];
+    reader.read_exact(&mut hdr).context("read sz header")?;
+    let line_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+    let count = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
+    if line_len == 0 || count == 0 {
+        return Ok(());
+    }
+
+    let batch_size = batch_size.max(1);
+    let mut prev = vec![0u8; line_len];
+    reader.read_exact(&mut prev).context("read first sz line")?;
+
+    let mut batch_data: Vec<u8> = Vec::with_capacity(batch_size * line_len);
+    let mut batch_count: u32 = 0;
+
+    let push_line =
+        |line: &[u8], batch_data: &mut Vec<u8>, batch_count: &mut u32, emit: &mut F| -> bool {
+            batch_data.extend_from_slice(line);
+            *batch_count += 1;
+            if (*batch_count as usize) >= batch_size {
+                let cont = emit(MatroidBatch {
+                    line_len,
+                    count: *batch_count,
+                    data: std::mem::take(batch_data),
+                });
+                *batch_count = 0;
+                batch_data.reserve(batch_size * line_len);
+                cont
+            } else {
+                true
+            }
+        };
+
+    if !push_line(&prev, &mut batch_data, &mut batch_count, &mut emit) {
+        return Ok(());
+    }
+
+    if count > 1 {
+        let b_bits = bits_for(line_len as u32);
+        let sentinel = line_len as u32;
+        let mut br = StreamingBitReader::new(reader);
+        let mut cur = prev;
+        for _ in 0..count - 1 {
+            loop {
+                let pos = br.read_bits(b_bits)?;
+                if pos == sentinel {
+                    break;
+                }
+                let p = pos as usize;
+                cur[p] = if cur[p] == b'*' { b'0' } else { b'*' };
+            }
+            if !push_line(&cur, &mut batch_data, &mut batch_count, &mut emit) {
+                return Ok(());
+            }
+        }
+    }
+
+    if batch_count > 0 {
+        emit(MatroidBatch {
+            line_len,
+            count: batch_count,
+            data: batch_data,
+        });
+    }
+    Ok(())
+}
+
+/// The pipeline plus its output receiver and task handles.
+pub struct Pipeline {
+    pub recv: mpsc::Receiver<MatroidBatch>,
+    pub download: JoinHandle<Result<()>>,
+    pub decode: JoinHandle<Result<()>>,
+}
+
+/// Build the pipeline. The download stage runs up to `buffer` concurrent HTTP
+/// fetches and preserves chunk order. The decode stage streams batches of up
+/// to `batch_size` matroids.
+pub fn build_pipeline(
+    client: Arc<reqwest::Client>,
+    chunks: Vec<ChunkMeta>,
+    buffer: usize,
+    batch_size: usize,
+) -> Pipeline {
+    let buffer = buffer.max(1);
+    let batch_size = batch_size.max(1);
+    let (xz_tx, mut xz_rx) = mpsc::channel::<Vec<u8>>(4);
+    let (batch_tx, batch_rx) = mpsc::channel::<MatroidBatch>(4);
+
+    let download_task = tokio::spawn(async move {
+        let stream = stream::iter(chunks.into_iter())
+            .map(move |chunk| {
+                let client = client.clone();
+                async move { download(&client, &chunk).await }
+            })
+            .buffered(buffer);
+        let mut stream = std::pin::pin!(stream);
+        while let Some(item) = stream.next().await {
+            let bytes = item?;
+            if xz_tx.send(bytes).await.is_err() {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let decode_task = tokio::spawn(async move {
+        while let Some(xz_bytes) = xz_rx.recv().await {
+            if batch_tx.is_closed() {
+                break;
+            }
+            let local_tx = batch_tx.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                decode_xz_sz_streaming(&xz_bytes, batch_size, |batch| {
+                    local_tx.blocking_send(batch).is_ok()
+                })
+            })
+            .await??;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    Pipeline {
+        recv: batch_rx,
+        download: download_task,
+        decode: decode_task,
+    }
+}
+
+/// Streaming writer for the sz format wrapped in xz compression.
+///
+/// The total matroid count must be known up front (the sz header stores it),
+/// which is fine for the rechunk binary because we know each output chunk's
+/// size from the global matroid count.
+pub struct SzXzWriter<W: Write> {
+    encoder: xz2::write::XzEncoder<W>,
+    line_len: usize,
+    b_bits: u32,
+    first_line: bool,
+    prev: Vec<u8>,
+    bit_buf: u8,
+    bit_pos: i32,
+    finished: bool,
+}
+
+impl<W: Write> SzXzWriter<W> {
+    /// Create a new writer, emitting the sz header eagerly.
+    pub fn new(writer: W, line_len: usize, count: u64, xz_level: u32) -> Result<Self> {
+        let mut encoder = xz2::write::XzEncoder::new(writer, xz_level);
+        let line_len_u32: u32 = line_len.try_into().context("line_len overflow")?;
+        encoder.write_all(&line_len_u32.to_le_bytes())?;
+        encoder.write_all(&count.to_le_bytes())?;
+        Ok(Self {
+            encoder,
+            line_len,
+            b_bits: bits_for(line_len_u32),
+            first_line: true,
+            prev: Vec::with_capacity(line_len),
+            bit_buf: 0,
+            bit_pos: 7,
+            finished: false,
+        })
+    }
+
+    /// Bits per diff position for this writer (`bits_for(line_len)`).
+    pub fn pos_bits(&self) -> u32 {
+        self.b_bits
+    }
+
+    /// Sentinel value ending the diff list for a single matroid.
+    pub fn sentinel(&self) -> u32 {
+        self.line_len as u32
+    }
+
+    /// Write the first-line literal. Must be called once before any diffs.
+    pub fn write_first_line(&mut self, line: &[u8]) -> Result<()> {
+        if !self.first_line {
+            return Err(anyhow!("first_line already written"));
+        }
+        if line.len() != self.line_len {
+            return Err(anyhow!(
+                "line length mismatch: got {}, expected {}",
+                line.len(),
+                self.line_len
+            ));
+        }
+        self.encoder.write_all(line)?;
+        self.prev.clear();
+        self.prev.extend_from_slice(line);
+        self.first_line = false;
+        Ok(())
+    }
+
+    /// Emit one diff position (as `pos_bits()` MSB-first) and flip that bit
+    /// in the internal `prev`, keeping the writer's state aligned with a
+    /// matroid one bit-flip ahead.
+    pub fn write_diff_pos(&mut self, pos: u32) -> Result<()> {
+        if self.first_line {
+            return Err(anyhow!("first_line must be written before diffs"));
+        }
+        if (pos as usize) >= self.line_len {
+            return Err(anyhow!("diff pos {pos} out of range"));
+        }
+        self.write_bits(pos, self.b_bits)?;
+        let p = pos as usize;
+        self.prev[p] = if self.prev[p] == b'*' { b'0' } else { b'*' };
+        Ok(())
+    }
+
+    /// Emit the sentinel value ending the current matroid's diff list.
+    pub fn end_line(&mut self) -> Result<()> {
+        if self.first_line {
+            return Err(anyhow!("first_line must be written before end_line"));
+        }
+        self.write_bits(self.line_len as u32, self.b_bits)?;
+        Ok(())
+    }
+
+    /// High-level: emit a complete matroid line. Equivalent to
+    /// `write_first_line` for the first call, else computes diffs vs the
+    /// previous line and emits them with a sentinel.
+    pub fn write_line(&mut self, line: &[u8]) -> Result<()> {
+        if line.len() != self.line_len {
+            return Err(anyhow!(
+                "line length mismatch: got {}, expected {}",
+                line.len(),
+                self.line_len
+            ));
+        }
+        if self.first_line {
+            return self.write_first_line(line);
+        }
+        for i in 0..self.line_len {
+            if line[i] != self.prev[i] {
+                self.write_bits(i as u32, self.b_bits)?;
+            }
+        }
+        self.write_bits(self.line_len as u32, self.b_bits)?;
+        self.prev.copy_from_slice(line);
+        Ok(())
+    }
+
+    fn write_bits(&mut self, val: u32, n: u32) -> Result<()> {
+        for i in (0..n).rev() {
+            if ((val >> i) & 1) != 0 {
+                self.bit_buf |= 1 << self.bit_pos;
+            }
+            if self.bit_pos == 0 {
+                self.encoder.write_all(&[self.bit_buf])?;
+                self.bit_buf = 0;
+                self.bit_pos = 7;
+            } else {
+                self.bit_pos -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush trailing partial byte, finalize the xz stream, and return the
+    /// underlying writer.
+    pub fn finish(mut self) -> Result<W> {
+        if !self.first_line && self.bit_pos < 7 {
+            self.encoder.write_all(&[self.bit_buf])?;
+        }
+        self.finished = true;
+        let w = self.encoder.finish().context("xz finalize")?;
+        Ok(w)
+    }
+}
