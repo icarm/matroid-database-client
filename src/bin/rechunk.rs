@@ -1,7 +1,13 @@
 //! `rechunk`: repack the matroid dataset into uniformly sized `.sz.xz` files.
 //!
-//! Inside a source chunk the diff bitstream from input is forwarded
-//! unchanged to the output bitstream — no decode-to-text round-trip. Only at
+//! Two input modes:
+//!   * (default) stream source chunks from the matroid-enumeration-app bucket
+//!     listed in `metadata.json`.
+//!   * `--input <file.sz.xz>`: rechunk a single locally-stored `.sz.xz` file
+//!     (covers parameter sets other than n10r05).
+//!
+//! Inside a source chunk the diff bitstream from input is forwarded unchanged
+//! to the output bitstream — no decode-to-text round-trip. Only at
 //! source-chunk boundaries (and at the start of each output chunk) is the
 //! current matroid materialized.
 
@@ -10,11 +16,11 @@ use clap::Parser;
 use futures::stream::{self, StreamExt};
 use matroid_iterator::{
     bits_for, download, load_metadata, make_client, ChunkMeta, StreamingBitReader, SzXzWriter,
-    LINE_LEN, PREFIX,
+    PREFIX as DEFAULT_PREFIX,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -30,7 +36,7 @@ struct Args {
     /// Stop before this output chunk index (default: all remaining).
     #[arg(long)]
     end_chunk: Option<u64>,
-    /// Pipeline lookahead (concurrent downloads).
+    /// Pipeline lookahead (concurrent downloads). Ignored in --input mode.
     #[arg(long, default_value_t = 16)]
     buffer: usize,
     /// Directory to write output chunks (created if missing).
@@ -43,12 +49,21 @@ struct Args {
     /// the same level for a slightly better ratio. Matches `xz -e` on the CLI.
     #[arg(long, default_value_t = false)]
     xz_extreme: bool,
+    /// Read input from a single local `.sz.xz` file instead of downloading
+    /// from the bucket. `line_len` is detected from the file's sz header.
+    #[arg(long)]
+    input: Option<PathBuf>,
+    /// Output filename prefix. Defaults to `n10r05` (matches the bucket).
+    /// Override for other parameter sets (e.g., `--prefix n13r03`).
+    #[arg(long, default_value_t = DEFAULT_PREFIX.to_string())]
+    prefix: String,
 }
 
 const LZMA_PRESET_EXTREME: u32 = 1 << 31;
 
 struct RechunkTranscoder {
     output_dir: PathBuf,
+    prefix: String,
     chunk_size: u64,
     end_output_chunk: u64,
     xz_level: u32,
@@ -68,18 +83,21 @@ struct RechunkTranscoder {
 }
 
 impl RechunkTranscoder {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         output_dir: PathBuf,
+        prefix: String,
         chunk_size: u64,
         start_output_chunk: u64,
         end_output_chunk: u64,
         xz_level: u32,
         total_matroids: u64,
         skip_in_first: u64,
+        line_len: usize,
     ) -> Self {
-        let line_len = LINE_LEN;
         Self {
             output_dir,
+            prefix,
             chunk_size,
             end_output_chunk,
             xz_level,
@@ -101,12 +119,14 @@ impl RechunkTranscoder {
         self.current_output_idx >= self.end_output_chunk
     }
 
-    fn process_source_chunk(&mut self, xz_bytes: &[u8]) -> Result<()> {
+    /// Process one source chunk read from `reader`. The reader is expected to
+    /// yield raw sz bytes (i.e., the caller has already xz-decompressed if
+    /// needed). The transcoder adds its own BufReader around it.
+    fn process_source_chunk<R: Read>(&mut self, reader: R) -> Result<()> {
         if self.is_done() {
             return Ok(());
         }
-        let decoder = xz2::read::XzDecoder::new(xz_bytes);
-        let mut reader = BufReader::with_capacity(1 << 16, decoder);
+        let mut reader = BufReader::with_capacity(1 << 16, reader);
 
         let mut hdr = [0u8; 12];
         reader.read_exact(&mut hdr).context("read sz header")?;
@@ -163,14 +183,9 @@ impl RechunkTranscoder {
             return Ok(());
         }
         if self.current_writer.is_none() {
-            // Apply diffs to derive the new matroid; open new output chunk with
-            // it as the first-line literal.
             self.apply_diffs_no_emit(br)?;
             self.open_new_output()?;
         } else {
-            // Pass-through: read diff bits from input, apply to cur, forward to
-            // the output writer (which keeps its own prev in sync via
-            // write_diff_pos).
             let writer = self.current_writer.as_mut().unwrap();
             loop {
                 let pos = br.read_bits(self.b_bits)?;
@@ -204,7 +219,7 @@ impl RechunkTranscoder {
         self.current_output_target = chunk_last_excl - chunk_first;
         let name = format!(
             "{}:{:013}-{:013}.sz.xz",
-            PREFIX,
+            self.prefix,
             chunk_first,
             chunk_last_excl - 1
         );
@@ -244,9 +259,6 @@ impl RechunkTranscoder {
     }
 }
 
-/// Pick the subset of source chunks needed to produce matroids in
-/// `[first_matroid, last_matroid_excl)`, plus how many matroids of the first
-/// selected source chunk must be skipped to reach `first_matroid`.
 fn select_source_chunks(
     meta: &[ChunkMeta],
     first_matroid: u64,
@@ -274,15 +286,90 @@ fn select_source_chunks(
     (selected, skip_in_first)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
-    if args.chunk_size == 0 {
-        anyhow::bail!("--chunk-size must be > 0");
-    }
-    std::fs::create_dir_all(&args.output_dir)
-        .with_context(|| format!("create {}", args.output_dir.display()))?;
+/// Read just the sz header (line_len, count) from an xz-compressed file.
+fn peek_sz_header(input: &Path) -> Result<(usize, u64)> {
+    let file = File::open(input).with_context(|| format!("open {}", input.display()))?;
+    let buf = BufReader::with_capacity(1 << 16, file);
+    let decoder = xz2::read::XzDecoder::new(buf);
+    let mut reader = BufReader::with_capacity(64, decoder);
+    let mut hdr = [0u8; 12];
+    reader.read_exact(&mut hdr).context("read sz header from input")?;
+    let line_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+    let count = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
+    Ok((line_len, count))
+}
 
+fn run_local_file(args: Args, input: &Path) -> Result<()> {
+    let (line_len, total_matroids) = peek_sz_header(input)?;
+    eprintln!(
+        "input {}: {} matroids, line_len={}",
+        input.display(),
+        total_matroids,
+        line_len
+    );
+
+    let total_output_chunks = total_matroids.div_ceil(args.chunk_size);
+    let end_chunk = args.end_chunk.unwrap_or(total_output_chunks).min(total_output_chunks);
+    if args.start_chunk >= end_chunk {
+        eprintln!(
+            "nothing to do: start_chunk={} end_chunk={}",
+            args.start_chunk, end_chunk
+        );
+        return Ok(());
+    }
+
+    let first_matroid = args.start_chunk * args.chunk_size;
+    if first_matroid > total_matroids {
+        anyhow::bail!(
+            "start_chunk*chunk_size ({first_matroid}) exceeds input matroid count ({total_matroids})"
+        );
+    }
+    let skip_in_first = first_matroid;
+
+    let xz_level = if args.xz_extreme {
+        args.xz_level | LZMA_PRESET_EXTREME
+    } else {
+        args.xz_level
+    };
+
+    let mut t = RechunkTranscoder::new(
+        args.output_dir.clone(),
+        args.prefix.clone(),
+        args.chunk_size,
+        args.start_chunk,
+        end_chunk,
+        xz_level,
+        total_matroids,
+        skip_in_first,
+        line_len,
+    );
+
+    eprintln!(
+        "rechunk: writing output chunks {}..{} of size {} (prefix={})",
+        args.start_chunk, end_chunk, args.chunk_size, args.prefix
+    );
+
+    let t0 = std::time::Instant::now();
+    let file = File::open(input).with_context(|| format!("open {}", input.display()))?;
+    let buf = BufReader::with_capacity(1 << 16, file);
+    let decoder = xz2::read::XzDecoder::new(buf);
+    t.process_source_chunk(decoder)?;
+    t.finalize()?;
+
+    let elapsed = t0.elapsed().as_secs_f64();
+    let rate = if elapsed > 0.0 {
+        t.written as f64 / elapsed
+    } else {
+        f64::INFINITY
+    };
+    eprintln!(
+        "{} matroids written in {:.3}s = {:.1} matroids/sec",
+        t.written, elapsed, rate
+    );
+    Ok(())
+}
+
+async fn run_download(args: Args) -> Result<()> {
     let client = make_client()?;
 
     let t_meta = std::time::Instant::now();
@@ -323,12 +410,10 @@ async fn main() -> Result<()> {
         })
         .buffered(args.buffer.max(1));
 
-    // Channel feeding the transcoder. Capacity is small so we don't pin
-    // huge xz blobs in memory unnecessarily — the downloader's `.buffered()`
-    // is the real prefetch knob.
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
 
     let output_dir = args.output_dir.clone();
+    let prefix = args.prefix.clone();
     let chunk_size = args.chunk_size;
     let start_chunk = args.start_chunk;
     let xz_level = if args.xz_extreme {
@@ -339,18 +424,21 @@ async fn main() -> Result<()> {
     let transcoder_task = tokio::task::spawn_blocking(move || -> Result<u64> {
         let mut t = RechunkTranscoder::new(
             output_dir,
+            prefix,
             chunk_size,
             start_chunk,
             end_chunk,
             xz_level,
             total_matroids,
             skip_in_first,
+            matroid_iterator::LINE_LEN,
         );
         while let Some(xz_bytes) = rx.blocking_recv() {
             if t.is_done() {
                 break;
             }
-            t.process_source_chunk(&xz_bytes)?;
+            let decoder = xz2::read::XzDecoder::new(xz_bytes.as_slice());
+            t.process_source_chunk(decoder)?;
         }
         t.finalize()?;
         Ok(t.written)
@@ -376,4 +464,19 @@ async fn main() -> Result<()> {
     };
     eprintln!("{written} matroids written in {elapsed:.3}s = {rate:.1} matroids/sec");
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.chunk_size == 0 {
+        anyhow::bail!("--chunk-size must be > 0");
+    }
+    std::fs::create_dir_all(&args.output_dir)
+        .with_context(|| format!("create {}", args.output_dir.display()))?;
+
+    match args.input.clone() {
+        Some(path) => tokio::task::spawn_blocking(move || run_local_file(args, &path)).await?,
+        None => run_download(args).await,
+    }
 }
