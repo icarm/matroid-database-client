@@ -72,6 +72,7 @@ struct RechunkTranscoder {
     line_len: usize,
     b_bits: u32,
     sentinel: u32,
+    digit_width: usize,
 
     current_writer: Option<SzXzWriter<BufWriter<File>>>,
     current_output_idx: u64,
@@ -105,6 +106,7 @@ impl RechunkTranscoder {
             line_len,
             b_bits: bits_for(line_len as u32),
             sentinel: line_len as u32,
+            digit_width: digits_needed(total_matroids),
             current_writer: None,
             current_output_idx: start_output_chunk,
             matroids_in_current_output: 0,
@@ -218,10 +220,11 @@ impl RechunkTranscoder {
         let chunk_last_excl = (chunk_first + self.chunk_size).min(self.total_matroids);
         self.current_output_target = chunk_last_excl - chunk_first;
         let name = format!(
-            "{}:{:013}-{:013}.sz.xz",
+            "{}:{:0width$}-{:0width$}.sz.xz",
             self.prefix,
             chunk_first,
-            chunk_last_excl - 1
+            chunk_last_excl - 1,
+            width = self.digit_width,
         );
         let path = self.output_dir.join(&name);
         let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
@@ -257,6 +260,21 @@ impl RechunkTranscoder {
         }
         Ok(())
     }
+}
+
+/// Minimum decimal digits needed to display every matroid index `0..total`.
+fn digits_needed(total: u64) -> usize {
+    if total <= 1 {
+        return 1;
+    }
+    let max_idx = total - 1;
+    let mut n = max_idx;
+    let mut d = 0;
+    while n > 0 {
+        d += 1;
+        n /= 10;
+    }
+    d
 }
 
 fn select_source_chunks(
