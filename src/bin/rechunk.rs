@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 #[command(about = "Repack matroids into uniformly sized .sz.xz chunks")]
 struct Args {
     /// Number of matroids per output chunk.
-    #[arg(long)]
+    #[arg(long, default_value_t = 100_000_000)]
     chunk_size: u64,
     /// First output chunk index to produce.
     #[arg(long, default_value_t = 0)]
