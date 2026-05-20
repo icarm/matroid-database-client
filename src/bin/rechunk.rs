@@ -49,6 +49,11 @@ struct Args {
     /// the same level for a slightly better ratio. Matches `xz -e` on the CLI.
     #[arg(long, default_value_t = false)]
     xz_extreme: bool,
+    /// Number of xz encoder threads (matches `xz -T N`). `1` is single
+    /// threaded (default behavior); higher values use liblzma's multi-thread
+    /// encoder. Useful for big chunk sizes where xz dominates wall time.
+    #[arg(long, default_value_t = 1)]
+    xz_threads: u32,
     /// Read input from a single local `.sz.xz` file instead of downloading
     /// from the bucket. `line_len` is detected from the file's sz header.
     #[arg(long)]
@@ -67,6 +72,7 @@ struct RechunkTranscoder {
     chunk_size: u64,
     end_output_chunk: u64,
     xz_level: u32,
+    xz_threads: u32,
     total_matroids: u64,
 
     line_len: usize,
@@ -95,6 +101,7 @@ impl RechunkTranscoder {
         start_output_chunk: u64,
         end_output_chunk: u64,
         xz_level: u32,
+        xz_threads: u32,
         total_matroids: u64,
         skip_in_first: u64,
         line_len: usize,
@@ -105,6 +112,7 @@ impl RechunkTranscoder {
             chunk_size,
             end_output_chunk,
             xz_level,
+            xz_threads,
             total_matroids,
             line_len,
             b_bits: bits_for(line_len as u32),
@@ -238,7 +246,13 @@ impl RechunkTranscoder {
         let file = File::create(&temp_path)
             .with_context(|| format!("create {}", temp_path.display()))?;
         let buf = BufWriter::with_capacity(1 << 20, file);
-        let mut writer = SzXzWriter::new(buf, self.line_len, self.current_output_target, self.xz_level)?;
+        let mut writer = SzXzWriter::new(
+            buf,
+            self.line_len,
+            self.current_output_target,
+            self.xz_level,
+            self.xz_threads,
+        )?;
         writer.write_first_line(&self.cur)?;
         self.current_writer = Some(writer);
         self.current_output_final_path = Some(final_path);
@@ -404,6 +418,7 @@ fn run_local_file(args: Args, input: &Path) -> Result<()> {
         args.start_chunk,
         end_chunk,
         xz_level,
+        args.xz_threads,
         total_matroids,
         skip_in_first,
         line_len,
@@ -486,6 +501,7 @@ async fn run_download(args: Args) -> Result<()> {
     } else {
         args.xz_level
     };
+    let xz_threads = args.xz_threads;
     let transcoder_task = tokio::task::spawn_blocking(move || -> Result<u64> {
         let mut t = RechunkTranscoder::new(
             output_dir,
@@ -494,6 +510,7 @@ async fn run_download(args: Args) -> Result<()> {
             start_chunk,
             end_chunk,
             xz_level,
+            xz_threads,
             total_matroids,
             skip_in_first,
             matroid_iterator::LINE_LEN,

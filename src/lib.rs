@@ -289,8 +289,29 @@ pub struct SzXzWriter<W: Write> {
 
 impl<W: Write> SzXzWriter<W> {
     /// Create a new writer, emitting the sz header eagerly.
-    pub fn new(writer: W, line_len: usize, count: u64, xz_level: u32) -> Result<Self> {
-        let mut encoder = xz2::write::XzEncoder::new(writer, xz_level);
+    ///
+    /// `xz_threads = 1` uses the default single-threaded encoder. Larger
+    /// values switch to liblzma's multi-threaded encoder (equivalent to
+    /// `xz -T N`), which parallelizes compression at the cost of slightly
+    /// more memory per thread.
+    pub fn new(
+        writer: W,
+        line_len: usize,
+        count: u64,
+        xz_level: u32,
+        xz_threads: u32,
+    ) -> Result<Self> {
+        let mut encoder = if xz_threads > 1 {
+            let stream = xz2::stream::MtStreamBuilder::new()
+                .preset(xz_level)
+                .threads(xz_threads)
+                .check(xz2::stream::Check::Crc64)
+                .encoder()
+                .context("build multi-threaded xz encoder")?;
+            xz2::write::XzEncoder::new_stream(writer, stream)
+        } else {
+            xz2::write::XzEncoder::new(writer, xz_level)
+        };
         let line_len_u32: u32 = line_len.try_into().context("line_len overflow")?;
         encoder.write_all(&line_len_u32.to_le_bytes())?;
         encoder.write_all(&count.to_le_bytes())?;
