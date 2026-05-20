@@ -30,9 +30,9 @@ struct Args {
     /// R2 bucket name.
     #[arg(long)]
     bucket: String,
-    /// Key prefix to prepend in the bucket (e.g. `n13r03/`). Empty means
-    /// upload files at the bucket root.
-    #[arg(long, default_value = "")]
+    /// Key prefix to prepend in the bucket. Files end up under
+    /// `<prefix><filename>` in R2.
+    #[arg(long, default_value = "enumeration/")]
     prefix: String,
     /// Local directory containing the `.sz.xz` files.
     #[arg(long, default_value = ".")]
