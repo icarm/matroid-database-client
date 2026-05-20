@@ -75,6 +75,9 @@ struct RechunkTranscoder {
     digit_width: usize,
 
     current_writer: Option<SzXzWriter<BufWriter<File>>>,
+    current_output_final_path: Option<PathBuf>,
+    current_output_temp_path: Option<PathBuf>,
+    tmp_counter: u64,
     current_output_idx: u64,
     matroids_in_current_output: u64,
     current_output_target: u64,
@@ -108,6 +111,9 @@ impl RechunkTranscoder {
             sentinel: line_len as u32,
             digit_width: digits_needed(total_matroids),
             current_writer: None,
+            current_output_final_path: None,
+            current_output_temp_path: None,
+            tmp_counter: 0,
             current_output_idx: start_output_chunk,
             matroids_in_current_output: 0,
             current_output_target: 0,
@@ -226,12 +232,17 @@ impl RechunkTranscoder {
             chunk_last_excl - 1,
             width = self.digit_width,
         );
-        let path = self.output_dir.join(&name);
-        let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        let final_path = self.output_dir.join(&name);
+        self.tmp_counter += 1;
+        let temp_path = unique_temp_path(&final_path, self.tmp_counter);
+        let file = File::create(&temp_path)
+            .with_context(|| format!("create {}", temp_path.display()))?;
         let buf = BufWriter::with_capacity(1 << 20, file);
         let mut writer = SzXzWriter::new(buf, self.line_len, self.current_output_target, self.xz_level)?;
         writer.write_first_line(&self.cur)?;
         self.current_writer = Some(writer);
+        self.current_output_final_path = Some(final_path);
+        self.current_output_temp_path = Some(temp_path);
         self.matroids_in_current_output = 0;
         eprintln!(
             "[{:>6}] writing {} ({} matroids)",
@@ -247,19 +258,55 @@ impl RechunkTranscoder {
             let w = self.current_writer.take().expect("writer present");
             let mut inner = w.finish().context("finalize output chunk")?;
             inner.flush().context("flush output file")?;
+            drop(inner);
+            let final_path = self
+                .current_output_final_path
+                .take()
+                .expect("final path present");
+            let temp_path = self
+                .current_output_temp_path
+                .take()
+                .expect("temp path present");
+            std::fs::rename(&temp_path, &final_path).with_context(|| {
+                format!(
+                    "atomic rename {} -> {}",
+                    temp_path.display(),
+                    final_path.display()
+                )
+            })?;
             self.current_output_idx += 1;
             self.matroids_in_current_output = 0;
         }
         Ok(())
     }
 
+    /// Final cleanup. A writer still being open here means we exited mid-chunk
+    /// (chunk not at target count) — that file is malformed (its header
+    /// claims a count it never reached), so we leave the `.tmp` file in place
+    /// rather than renaming. The leftover `.tmp` is the user-visible signal
+    /// that the run did not complete this chunk.
     fn finalize(&mut self) -> Result<()> {
         if let Some(w) = self.current_writer.take() {
-            let mut inner = w.finish().context("finalize trailing output chunk")?;
-            inner.flush().context("flush trailing output file")?;
+            let _ = w.finish();
+            self.current_output_final_path.take();
+            if let Some(p) = self.current_output_temp_path.take() {
+                eprintln!(
+                    "warning: chunk incomplete; left partial file at {}",
+                    p.display()
+                );
+            }
         }
         Ok(())
     }
+}
+
+/// Construct a per-process, per-chunk-open unique temp path, namespaced under
+/// the final file's name so a `ls *.tmp` from the user clearly shows which
+/// final outputs are still in progress.
+fn unique_temp_path(final_path: &Path, counter: u64) -> PathBuf {
+    let mut s = final_path.as_os_str().to_owned();
+    s.push(format!(".{}.{}.tmp", std::process::id(), counter));
+    PathBuf::from(s)
 }
 
 /// Minimum decimal digits needed to display every matroid index `0..total`.
