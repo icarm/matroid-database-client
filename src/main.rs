@@ -24,12 +24,12 @@ struct Args {
     /// Rank.
     #[arg(required_unless_present = "legacy_manifest")]
     r: Option<u32>,
-    /// First chunk index in the manifest to emit (0-based).
+    /// First matroid index (in the global enumeration) to emit.
     #[arg(long, default_value_t = 0)]
-    start: usize,
-    /// Stop before this chunk index (0-based, exclusive).
+    start: u64,
+    /// Stop before this matroid index (exclusive). Default: emit through end.
     #[arg(long)]
-    end: Option<usize>,
+    end: Option<u64>,
     /// How many chunks to keep buffered ahead (download concurrency).
     #[arg(long, default_value_t = 16)]
     buffer: usize,
@@ -63,12 +63,43 @@ async fn main() -> Result<()> {
         t_meta.elapsed().as_secs_f64()
     );
 
-    let end = args.end.unwrap_or(meta.len()).min(meta.len());
-    let filtered: Vec<ChunkMeta> = meta
-        .into_iter()
-        .skip(args.start)
-        .take(end.saturating_sub(args.start))
-        .collect();
+    let total_matroids: u64 = meta.iter().map(|c| c.matroid_count).sum();
+    let start = args.start;
+    let end = args.end.unwrap_or(total_matroids).min(total_matroids);
+    if start >= end {
+        eprintln!("nothing to do: start={start} end={end} (total={total_matroids})");
+        return Ok(());
+    }
+
+    // Pick source chunks covering [start, end); how many matroids of the
+    // first selected chunk must be skipped to reach `start`.
+    let mut filtered: Vec<ChunkMeta> = Vec::new();
+    let mut skip_in_first: u64 = 0;
+    let mut cum: u64 = 0;
+    let mut first_kept = true;
+    for c in meta.iter() {
+        let end_excl = cum + c.matroid_count;
+        if end_excl > start && cum < end {
+            if first_kept {
+                skip_in_first = start - cum;
+                first_kept = false;
+            }
+            filtered.push(c.clone());
+        }
+        cum = end_excl;
+        if cum >= end {
+            break;
+        }
+    }
+    let max_to_emit = end - start;
+    eprintln!(
+        "emitting matroids {}..{} ({} total, {} chunks, skip {} in first)",
+        start,
+        end,
+        max_to_emit,
+        filtered.len(),
+        skip_in_first
+    );
 
     let Pipeline { mut recv, download, decode } =
         build_pipeline(Arc::new(client), filtered, args.buffer, DEFAULT_BATCH_SIZE);
@@ -77,12 +108,23 @@ async fn main() -> Result<()> {
     let writer_task = tokio::task::spawn_blocking(move || -> Result<u64> {
         let stdout = std::io::stdout();
         let mut out = BufWriter::with_capacity(1 << 17, stdout.lock());
-        let mut total: u64 = 0;
-        while let Some(batch) = recv.blocking_recv() {
-            for i in 0..batch.count as usize {
+        let mut to_skip = skip_in_first;
+        let mut emitted: u64 = 0;
+        'outer: while let Some(batch) = recv.blocking_recv() {
+            // Whole-batch skip when we're still inside the skip window.
+            if to_skip >= batch.count as u64 {
+                to_skip -= batch.count as u64;
+                continue;
+            }
+            let start_i = to_skip as usize;
+            to_skip = 0;
+            for i in start_i..batch.count as usize {
+                if emitted >= max_to_emit {
+                    break 'outer;
+                }
                 match out.write_all(batch.line(i)).and_then(|()| out.write_all(b"\n")) {
-                    Ok(()) => total += 1,
-                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(total),
+                    Ok(()) => emitted += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(emitted),
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -92,7 +134,7 @@ async fn main() -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
             Err(e) => return Err(e.into()),
         }
-        Ok(total)
+        Ok(emitted)
     });
 
     let count = writer_task.await??;
