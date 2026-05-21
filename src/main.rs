@@ -1,25 +1,42 @@
 //! `matroid-iterator`: stream every matroid as one `0`/`*` line on stdout.
+//!
+//! Default: positional `n` and `r` resolve to a v2 manifest at
+//! `https://matroids.icarm.cloud/enumeration/n{n:02}r{r:02}/manifest.json`.
+//!
+//! `--legacy-manifest <url>` overrides the default and fetches a legacy
+//! `metadata.json` (e.g. the n10r05 workers.dev endpoint).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use matroid_iterator::{
-    build_pipeline, load_metadata, make_client, ChunkMeta, Pipeline, DEFAULT_BATCH_SIZE,
+    build_pipeline, load_metadata, load_v2_manifest, make_client, ChunkMeta, Pipeline,
+    DEFAULT_BATCH_SIZE,
 };
 use std::io::{BufWriter, Write};
 use std::sync::Arc;
 
 #[derive(Parser, Debug)]
-#[command(about = "Iterate every matroid enumerated by matroid-enumeration-app")]
+#[command(about = "Iterate every matroid in an enumeration as 0/* lines on stdout")]
 struct Args {
-    /// First chunk_id to emit.
+    /// Number of elements (matroid groundset size).
+    #[arg(required_unless_present = "legacy_manifest")]
+    n: Option<u32>,
+    /// Rank.
+    #[arg(required_unless_present = "legacy_manifest")]
+    r: Option<u32>,
+    /// First chunk index in the manifest to emit (0-based).
     #[arg(long, default_value_t = 0)]
-    start: u32,
-    /// Stop before this chunk_id.
+    start: usize,
+    /// Stop before this chunk index (0-based, exclusive).
     #[arg(long)]
-    end: Option<u32>,
+    end: Option<usize>,
     /// How many chunks to keep buffered ahead (download concurrency).
     #[arg(long, default_value_t = 16)]
     buffer: usize,
+    /// URL of a legacy `metadata.json`. If set, overrides `n`/`r` and the
+    /// default v2 manifest URL.
+    #[arg(long)]
+    legacy_manifest: Option<String>,
 }
 
 #[tokio::main]
@@ -28,19 +45,29 @@ async fn main() -> Result<()> {
     let client = make_client()?;
 
     let t_meta = std::time::Instant::now();
-    let meta = load_metadata(&client).await?;
+    let (source_label, meta) = match args.legacy_manifest.as_deref() {
+        Some(url) => (url.to_string(), load_metadata(&client, url).await?),
+        None => {
+            let n = args.n.context("internal: --n required (clap should have caught this)")?;
+            let r = args.r.context("internal: --r required (clap should have caught this)")?;
+            let url = format!(
+                "https://matroids.icarm.cloud/enumeration/n{n:02}r{r:02}/manifest.json"
+            );
+            let meta = load_v2_manifest(&client, &url).await?;
+            (url, meta)
+        }
+    };
     eprintln!(
-        "metadata.json: {} chunks loaded in {:.2}s",
+        "{source_label}: {} chunks loaded in {:.2}s",
         meta.len(),
         t_meta.elapsed().as_secs_f64()
     );
 
-    let start = args.start;
-    let end = args.end;
+    let end = args.end.unwrap_or(meta.len()).min(meta.len());
     let filtered: Vec<ChunkMeta> = meta
         .into_iter()
-        .filter(|c| c.chunk_id >= start)
-        .take_while(|c| end.map_or(true, |e| c.chunk_id < e))
+        .skip(args.start)
+        .take(end.saturating_sub(args.start))
         .collect();
 
     let Pipeline { mut recv, download, decode } =

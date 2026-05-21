@@ -26,10 +26,12 @@ pub const LINE_LEN: usize = 252;
 /// Default number of matroids per pipeline batch.
 pub const DEFAULT_BATCH_SIZE: usize = 16_384;
 
-#[derive(Deserialize, Clone, Debug)]
+/// A source chunk as far as the pipeline cares: where to fetch it, and how
+/// many matroids it contains. Constructed from either the legacy
+/// `metadata.json` (workers.dev) or a v2 `manifest.json` (matroids.icarm.cloud).
+#[derive(Clone, Debug)]
 pub struct ChunkMeta {
-    pub chunk_id: u32,
-    pub hash: String,
+    pub url: String,
     pub matroid_count: u64,
 }
 
@@ -37,25 +39,88 @@ pub fn make_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().user_agent(USER_AGENT).build()?)
 }
 
-pub async fn load_metadata(client: &reqwest::Client) -> Result<Vec<ChunkMeta>> {
-    let mut meta: Vec<ChunkMeta> = client
-        .get(format!("{BASE_URL}/metadata.json"))
+/// Convenience: the URL of the legacy n10r05 `metadata.json`.
+pub fn legacy_metadata_url() -> String {
+    format!("{BASE_URL}/metadata.json")
+}
+
+/// Load a legacy `metadata.json` from `manifest_url` and expand each entry to
+/// an absolute object URL using [`BASE_URL`] and [`PREFIX`]. The URL is
+/// configurable so the caller can point at the workers.dev endpoint or any
+/// equivalently-shaped legacy index.
+pub async fn load_metadata(
+    client: &reqwest::Client,
+    manifest_url: &str,
+) -> Result<Vec<ChunkMeta>> {
+    #[derive(Deserialize)]
+    struct LegacyEntry {
+        chunk_id: u32,
+        hash: String,
+        matroid_count: u64,
+    }
+    let mut legacy: Vec<LegacyEntry> = client
+        .get(manifest_url)
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .with_context(|| format!("GET {manifest_url}"))?
+        .error_for_status()
+        .with_context(|| format!("status from {manifest_url}"))?
         .json()
-        .await?;
-    meta.sort_by_key(|c| c.chunk_id);
-    Ok(meta)
+        .await
+        .with_context(|| format!("parse {manifest_url}"))?;
+    legacy.sort_by_key(|c| c.chunk_id);
+    let chunks = legacy
+        .into_iter()
+        .map(|c| ChunkMeta {
+            url: format!(
+                "{}/objects/{}/{:06}-{}",
+                BASE_URL, PREFIX, c.chunk_id, c.hash
+            ),
+            matroid_count: c.matroid_count,
+        })
+        .collect();
+    Ok(chunks)
+}
+
+/// Load a v2 `manifest.json` (e.g.
+/// `https://matroids.icarm.cloud/enumeration/n13r03/manifest.json`).
+/// The manifest already lists absolute chunk URLs in order, so we just
+/// project the fields we care about.
+pub async fn load_v2_manifest(
+    client: &reqwest::Client,
+    manifest_url: &str,
+) -> Result<Vec<ChunkMeta>> {
+    #[derive(Deserialize)]
+    struct V2Chunk {
+        url: String,
+        count: u64,
+    }
+    #[derive(Deserialize)]
+    struct V2Manifest {
+        chunks: Vec<V2Chunk>,
+    }
+    let manifest: V2Manifest = client
+        .get(manifest_url)
+        .send()
+        .await
+        .with_context(|| format!("GET {manifest_url}"))?
+        .error_for_status()
+        .with_context(|| format!("status from {manifest_url}"))?
+        .json()
+        .await
+        .with_context(|| format!("parse manifest at {manifest_url}"))?;
+    let chunks = manifest
+        .chunks
+        .into_iter()
+        .map(|c| ChunkMeta { url: c.url, matroid_count: c.count })
+        .collect();
+    Ok(chunks)
 }
 
 pub async fn download(client: &reqwest::Client, chunk: &ChunkMeta) -> Result<Vec<u8>> {
-    let url = format!(
-        "{}/objects/{}/{:06}-{}",
-        BASE_URL, PREFIX, chunk.chunk_id, chunk.hash
-    );
+    let url = &chunk.url;
     let resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
         .with_context(|| format!("GET {url}"))?
