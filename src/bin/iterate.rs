@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use matroid_database_client_tools::{
+use matroid_database_client::{
     build_pipeline, load_metadata, load_v2_manifest, make_client, ChunkMeta, Pipeline,
     DEFAULT_BATCH_SIZE,
 };

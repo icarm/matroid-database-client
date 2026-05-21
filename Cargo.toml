@@ -1,5 +1,5 @@
 [package]
-name = "matroid-database-client-tools"
+name = "matroid-database-client"
 version = "0.1.0"
 edition = "2021"
 

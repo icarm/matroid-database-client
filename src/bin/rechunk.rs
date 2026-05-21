@@ -14,7 +14,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures::stream::{self, StreamExt};
-use matroid_database_client_tools::{
+use matroid_database_client::{
     bits_for, download, legacy_metadata_url, load_metadata, make_client, ChunkMeta,
     StreamingBitReader, SzXzWriter,
     PREFIX as DEFAULT_PREFIX,
@@ -514,7 +514,7 @@ async fn run_download(args: Args) -> Result<()> {
             xz_threads,
             total_matroids,
             skip_in_first,
-            matroid_database_client_tools::LINE_LEN,
+            matroid_database_client::LINE_LEN,
         );
         while let Some(xz_bytes) = rx.blocking_recv() {
             if t.is_done() {

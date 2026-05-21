@@ -1,4 +1,4 @@
-//! Shared building blocks for the matroid-database-client-tools binaries.
+//! Shared building blocks for the matroid-database-client binaries.
 //!
 //! The pipeline pulls every chunk of the matroid enumeration through two
 //! concurrent stages connected by a bounded mpsc channel:
@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 
 pub const BASE_URL: &str = "https://matroid-enumeration.icarm.workers.dev";
 pub const PREFIX: &str = "n10r05";
-pub const USER_AGENT: &str = "matroid-database-client-tools/0.1 (rust)";
+pub const USER_AGENT: &str = "matroid-database-client/0.1 (rust)";
 /// C(10, 5) — every matroid line is this many '0'/'*' characters.
 pub const LINE_LEN: usize = 252;
 /// Default number of matroids per pipeline batch.
