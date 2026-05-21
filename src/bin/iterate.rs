@@ -31,7 +31,7 @@ struct Args {
     #[arg(long)]
     end: Option<u64>,
     /// How many chunks to keep buffered ahead (download concurrency).
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 4)]
     buffer: usize,
     /// URL of a legacy `metadata.json`. If set, overrides `n`/`r` and the
     /// default v2 manifest URL.

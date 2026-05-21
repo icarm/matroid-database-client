@@ -38,7 +38,7 @@ struct Args {
     #[arg(long)]
     end_chunk: Option<u64>,
     /// Pipeline lookahead (concurrent downloads). Ignored in --input mode.
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 4)]
     buffer: usize,
     /// Directory to write output chunks (created if missing).
     #[arg(long, default_value = ".")]
