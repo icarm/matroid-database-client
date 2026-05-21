@@ -1,4 +1,4 @@
-//! `matroid-iterator`: stream every matroid as one `0`/`*` line on stdout.
+//! `iterate`: stream every matroid as one `0`/`*` line on stdout.
 //!
 //! Default: positional `n` and `r` resolve to a v2 manifest at
 //! `https://matroids.icarm.cloud/enumeration/n{n:02}r{r:02}/manifest.json`.
@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use matroid_iterator::{
+use matroid_database_client_tools::{
     build_pipeline, load_metadata, load_v2_manifest, make_client, ChunkMeta, Pipeline,
     DEFAULT_BATCH_SIZE,
 };

@@ -794,7 +794,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "matroid-iterator"
+name = "matroid-database-client-tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
