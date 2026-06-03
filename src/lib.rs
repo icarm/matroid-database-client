@@ -117,20 +117,74 @@ pub async fn load_v2_manifest(
     Ok(chunks)
 }
 
-pub async fn download(client: &reqwest::Client, chunk: &ChunkMeta) -> Result<Vec<u8>> {
-    let url = &chunk.url;
+/// Maximum number of attempts (1 initial + retries) per chunk download.
+pub const DOWNLOAD_MAX_ATTEMPTS: u32 = 5;
+/// Base backoff between download retries; doubles each attempt.
+pub const DOWNLOAD_BASE_DELAY_MS: u64 = 500;
+
+/// A download error tagged with whether it's worth retrying.
+enum DownloadError {
+    /// Transient (transport hiccup, 408/429, 5xx): retry with backoff.
+    Retryable(anyhow::Error),
+    /// Permanent (4xx other than 408/429): give up immediately.
+    Fatal(anyhow::Error),
+}
+
+/// A single download attempt. Transport errors and retryable HTTP statuses are
+/// classified as [`DownloadError::Retryable`]; other non-success statuses are
+/// [`DownloadError::Fatal`].
+async fn download_once(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, DownloadError> {
     let resp = client
         .get(url)
         .send()
         .await
-        .with_context(|| format!("GET {url}"))?
-        .error_for_status()
-        .with_context(|| format!("status from {url}"))?;
-    let bytes = resp
-        .bytes()
-        .await
-        .with_context(|| format!("body from {url}"))?;
+        .map_err(|e| DownloadError::Retryable(anyhow::Error::new(e).context(format!("GET {url}"))))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err = anyhow!("status {status} from {url}");
+        // 408 Request Timeout and 429 Too Many Requests are transient, as is
+        // anything 5xx; other 4xx (404, 403, ...) won't fix themselves.
+        return Err(
+            if status.is_server_error() || status == 408 || status == 429 {
+                DownloadError::Retryable(err)
+            } else {
+                DownloadError::Fatal(err)
+            },
+        );
+    }
+    let bytes = resp.bytes().await.map_err(|e| {
+        DownloadError::Retryable(anyhow::Error::new(e).context(format!("body from {url}")))
+    })?;
     Ok(bytes.to_vec())
+}
+
+/// Download a chunk, retrying transient failures (transport errors, 408/429,
+/// 5xx) up to [`DOWNLOAD_MAX_ATTEMPTS`] times with exponential backoff. This
+/// makes long runs robust to the occasional HTTP/2 stream/protocol hiccup that
+/// would otherwise abort a whole slice.
+pub async fn download(client: &reqwest::Client, chunk: &ChunkMeta) -> Result<Vec<u8>> {
+    let url = &chunk.url;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match download_once(client, url).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(DownloadError::Fatal(e)) => return Err(e),
+            Err(DownloadError::Retryable(e)) => {
+                if attempt >= DOWNLOAD_MAX_ATTEMPTS {
+                    return Err(e).with_context(|| {
+                        format!("download {url} failed after {attempt} attempts")
+                    });
+                }
+                let delay = DOWNLOAD_BASE_DELAY_MS << (attempt - 1);
+                eprintln!(
+                    "download attempt {attempt}/{DOWNLOAD_MAX_ATTEMPTS} for {url} failed: {e:#}; \
+                     retrying in {delay}ms"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+        }
+    }
 }
 
 pub fn bits_for(mut max_val: u32) -> u32 {
