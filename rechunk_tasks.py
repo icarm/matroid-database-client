@@ -419,12 +419,24 @@ def main():
     own, passthrough = split_argv(sys.argv[1:])
     ap = argparse.ArgumentParser(
         description="Resumable, parallel driver for the full rechunk computation.",
+        epilog="Pass rechunk xz/output flags after a `--` separator at init time "
+               "(see `init -h`), e.g.: init --output-dir n10r05 -- --xz-level 9",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--base", default="tasks", help="task-state directory (default: tasks)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_init = sub.add_parser("init", help="download manifest and create task files")
+    p_init = sub.add_parser(
+        "init", help="download manifest and create task files",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Flags after a `--` separator are forwarded verbatim to every "
+               "rechunk process and stored in config.json, e.g.:\n"
+               "  init --output-dir n10r05 -- --xz-level 9 --xz-extreme\n\n"
+               "Use this for rechunk's xz/output knobs (--xz-level, --xz-extreme, "
+               "--buffer). Do NOT pass driver-owned flags there "
+               "(--start-chunk/--end-chunk/--chunk-size/--xz-threads/"
+               "--metadata-file/--output-dir/--prefix); the driver sets those "
+               "itself and a duplicate would error at run time.")
     p_init.add_argument("--output-dir", default=DEFAULT_PREFIX,
                         help=f"where rechunk writes chunks (default: {DEFAULT_PREFIX})")
     p_init.add_argument("--prefix", default=DEFAULT_PREFIX)
