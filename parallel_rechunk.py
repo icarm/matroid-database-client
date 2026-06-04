@@ -48,6 +48,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_METADATA_URL = "https://matroid-enumeration.icarm.workers.dev/metadata.json"
 DEFAULT_CHUNK_SIZE = 100_000_000
+USER_AGENT = "matroid-database-client/0.1 (parallel_rechunk.py)"
 
 _print_lock = threading.Lock()
 _active = {}  # pid -> Popen
@@ -62,7 +63,8 @@ def log(msg):
 
 def total_output_chunks(metadata_url, chunk_size):
     log(f"fetching {metadata_url} to compute the output-chunk count ...")
-    with urllib.request.urlopen(metadata_url, timeout=120) as resp:
+    req = urllib.request.Request(metadata_url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=120) as resp:
         meta = json.load(resp)
     total = sum(int(c["matroid_count"]) for c in meta)
     n = math.ceil(total / chunk_size)

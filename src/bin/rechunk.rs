@@ -15,8 +15,8 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use futures::stream::{self, StreamExt};
 use matroid_database_client::{
-    bits_for, download, legacy_metadata_url, load_metadata, make_client, ChunkMeta,
-    StreamingBitReader, SzXzWriter,
+    bits_for, download, legacy_metadata_url, load_metadata, load_metadata_from_path, make_client,
+    ChunkMeta, StreamingBitReader, SzXzWriter,
     PREFIX as DEFAULT_PREFIX,
 };
 use std::fs::File;
@@ -59,6 +59,11 @@ struct Args {
     /// from the bucket. `line_len` is detected from the file's sz header.
     #[arg(long)]
     input: Option<PathBuf>,
+    /// Read source-chunk metadata from a local legacy `metadata.json` instead
+    /// of fetching it from the bucket. Lets a driver download it once and
+    /// reuse it across many invocations. Ignored in `--input` mode.
+    #[arg(long)]
+    metadata_file: Option<PathBuf>,
     /// Output filename prefix. Defaults to `n10r05` (matches the bucket).
     /// Override for other parameter sets (e.g., `--prefix n13r03`).
     #[arg(long, default_value_t = DEFAULT_PREFIX.to_string())]
@@ -454,7 +459,10 @@ async fn run_download(args: Args) -> Result<()> {
     let client = make_client()?;
 
     let t_meta = std::time::Instant::now();
-    let meta = load_metadata(&client, &legacy_metadata_url()).await?;
+    let meta = match &args.metadata_file {
+        Some(path) => load_metadata_from_path(path)?,
+        None => load_metadata(&client, &legacy_metadata_url()).await?,
+    };
     let total_matroids: u64 = meta.iter().map(|c| c.matroid_count).sum();
     let total_output_chunks = total_matroids.div_ceil(args.chunk_size);
     eprintln!(

@@ -48,17 +48,30 @@ pub fn legacy_metadata_url() -> String {
 /// an absolute object URL using [`BASE_URL`] and [`PREFIX`]. The URL is
 /// configurable so the caller can point at the workers.dev endpoint or any
 /// equivalently-shaped legacy index.
+#[derive(Deserialize)]
+struct LegacyEntry {
+    chunk_id: u32,
+    hash: String,
+    matroid_count: u64,
+}
+
+/// Sort legacy entries by chunk id and expand each to an absolute object URL.
+fn legacy_to_chunks(mut legacy: Vec<LegacyEntry>) -> Vec<ChunkMeta> {
+    legacy.sort_by_key(|c| c.chunk_id);
+    legacy
+        .into_iter()
+        .map(|c| ChunkMeta {
+            url: format!("{}/objects/{}/{:06}-{}", BASE_URL, PREFIX, c.chunk_id, c.hash),
+            matroid_count: c.matroid_count,
+        })
+        .collect()
+}
+
 pub async fn load_metadata(
     client: &reqwest::Client,
     manifest_url: &str,
 ) -> Result<Vec<ChunkMeta>> {
-    #[derive(Deserialize)]
-    struct LegacyEntry {
-        chunk_id: u32,
-        hash: String,
-        matroid_count: u64,
-    }
-    let mut legacy: Vec<LegacyEntry> = client
+    let legacy: Vec<LegacyEntry> = client
         .get(manifest_url)
         .send()
         .await
@@ -68,18 +81,19 @@ pub async fn load_metadata(
         .json()
         .await
         .with_context(|| format!("parse {manifest_url}"))?;
-    legacy.sort_by_key(|c| c.chunk_id);
-    let chunks = legacy
-        .into_iter()
-        .map(|c| ChunkMeta {
-            url: format!(
-                "{}/objects/{}/{:06}-{}",
-                BASE_URL, PREFIX, c.chunk_id, c.hash
-            ),
-            matroid_count: c.matroid_count,
-        })
-        .collect();
-    Ok(chunks)
+    Ok(legacy_to_chunks(legacy))
+}
+
+/// Load a legacy `metadata.json` from a local file instead of fetching it.
+/// Lets a driver download the (large) manifest once and reuse it across many
+/// `rechunk` invocations.
+pub fn load_metadata_from_path(path: &std::path::Path) -> Result<Vec<ChunkMeta>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("open metadata file {}", path.display()))?;
+    let reader = std::io::BufReader::new(file);
+    let legacy: Vec<LegacyEntry> = serde_json::from_reader(reader)
+        .with_context(|| format!("parse metadata file {}", path.display()))?;
+    Ok(legacy_to_chunks(legacy))
 }
 
 /// Load a v2 `manifest.json` (e.g.
