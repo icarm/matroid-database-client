@@ -40,7 +40,16 @@ pub struct ChunkMeta {
 }
 
 pub fn make_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().user_agent(USER_AGENT).build()?)
+    // Force HTTP/1.1. Against Cloudflare's edge (Worker proxy *and* the public
+    // R2 bucket) we intermittently get an h2 RST_STREAM with PROTOCOL_ERROR
+    // ("stream error received: unspecific protocol error detected") mid-body
+    // under sustained concurrent downloads. HTTP/1.1 uses separate keep-alive
+    // connections instead of multiplexed streams, which avoids that failure
+    // mode entirely. (The download retry remains as a backstop.)
+    Ok(reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .http1_only()
+        .build()?)
 }
 
 /// Default base for object downloads: the Worker proxy at `{BASE_URL}/objects`.
