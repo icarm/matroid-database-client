@@ -144,7 +144,11 @@ impl RechunkTranscoder {
     /// Process one source chunk read from `reader`. The reader is expected to
     /// yield raw sz bytes (i.e., the caller has already xz-decompressed if
     /// needed). The transcoder adds its own BufReader around it.
-    fn process_source_chunk<R: Read>(&mut self, reader: R) -> Result<()> {
+    fn process_source_chunk<R: Read>(
+        &mut self,
+        reader: R,
+        expected_count: Option<u64>,
+    ) -> Result<()> {
         if self.is_done() {
             return Ok(());
         }
@@ -156,6 +160,14 @@ impl RechunkTranscoder {
         let src_count = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
         if src_line_len != self.line_len {
             anyhow::bail!("unexpected sz line_len {src_line_len} (want {})", self.line_len);
+        }
+        if let Some(expected) = expected_count {
+            if src_count != expected {
+                anyhow::bail!(
+                    "source chunk matroid_count mismatch: manifest says {expected}, \
+                     sz header says {src_count}"
+                );
+            }
         }
         if src_count == 0 {
             return Ok(());
@@ -439,7 +451,9 @@ fn run_local_file(args: Args, input: &Path) -> Result<()> {
     let file = File::open(input).with_context(|| format!("open {}", input.display()))?;
     let buf = BufReader::with_capacity(1 << 16, file);
     let decoder = xz2::read::XzDecoder::new(buf);
-    t.process_source_chunk(decoder)?;
+    // Single-file input has no per-chunk manifest count to check against; its
+    // sz header count is the total and is read directly above.
+    t.process_source_chunk(decoder, None)?;
     t.finalize()?;
 
     let elapsed = t0.elapsed().as_secs_f64();
@@ -495,11 +509,16 @@ async fn run_download(args: Args) -> Result<()> {
     let download_stream = stream::iter(filtered.into_iter())
         .map(move |chunk| {
             let client = client.clone();
-            async move { download(&client, &chunk).await }
+            // Carry the manifest count alongside the bytes so the transcoder
+            // can check it against the chunk's sz header.
+            async move {
+                let count = chunk.matroid_count;
+                download(&client, &chunk).await.map(|bytes| (bytes, count))
+            }
         })
         .buffered(args.buffer.max(1));
 
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
+    let (tx, mut rx) = mpsc::channel::<(Vec<u8>, u64)>(2);
 
     let output_dir = args.output_dir.clone();
     let prefix = args.prefix.clone();
@@ -524,12 +543,12 @@ async fn run_download(args: Args) -> Result<()> {
             skip_in_first,
             matroid_database_client::LINE_LEN,
         );
-        while let Some(xz_bytes) = rx.blocking_recv() {
+        while let Some((xz_bytes, expected_count)) = rx.blocking_recv() {
             if t.is_done() {
                 break;
             }
             let decoder = xz2::read::XzDecoder::new(xz_bytes.as_slice());
-            t.process_source_chunk(decoder)?;
+            t.process_source_chunk(decoder, Some(expected_count))?;
         }
         t.finalize()?;
         Ok(t.written)
@@ -538,8 +557,8 @@ async fn run_download(args: Args) -> Result<()> {
     let t0 = std::time::Instant::now();
     let mut download_stream = std::pin::pin!(download_stream);
     while let Some(item) = download_stream.next().await {
-        let xz_bytes = item?;
-        if tx.send(xz_bytes).await.is_err() {
+        let payload = item?;
+        if tx.send(payload).await.is_err() {
             break;
         }
     }

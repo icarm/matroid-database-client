@@ -33,6 +33,10 @@ pub const DEFAULT_BATCH_SIZE: usize = 16_384;
 pub struct ChunkMeta {
     pub url: String,
     pub matroid_count: u64,
+    /// Expected sha256 (hex) of the compressed object bytes, when the manifest
+    /// provides it (legacy `metadata.json` does; v2 `manifest.json` does not).
+    /// [`download`] verifies the downloaded bytes against this.
+    pub sha256: Option<String>,
 }
 
 pub fn make_client() -> Result<reqwest::Client> {
@@ -63,6 +67,7 @@ fn legacy_to_chunks(mut legacy: Vec<LegacyEntry>) -> Vec<ChunkMeta> {
         .map(|c| ChunkMeta {
             url: format!("{}/objects/{}/{:06}-{}", BASE_URL, PREFIX, c.chunk_id, c.hash),
             matroid_count: c.matroid_count,
+            sha256: Some(c.hash),
         })
         .collect()
 }
@@ -126,7 +131,7 @@ pub async fn load_v2_manifest(
     let chunks = manifest
         .chunks
         .into_iter()
-        .map(|c| ChunkMeta { url: c.url, matroid_count: c.count })
+        .map(|c| ChunkMeta { url: c.url, matroid_count: c.count, sha256: None })
         .collect();
     Ok(chunks)
 }
@@ -144,10 +149,26 @@ enum DownloadError {
     Fatal(anyhow::Error),
 }
 
-/// A single download attempt. Transport errors and retryable HTTP statuses are
-/// classified as [`DownloadError::Retryable`]; other non-success statuses are
-/// [`DownloadError::Fatal`].
-async fn download_once(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, DownloadError> {
+/// Lowercase hex encoding of a byte slice.
+fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// A single download attempt. Transport errors, retryable HTTP statuses, and
+/// sha256 mismatches are classified as [`DownloadError::Retryable`]; other
+/// non-success statuses are [`DownloadError::Fatal`]. When `chunk.sha256` is
+/// set, the downloaded bytes are verified against it (a mismatch means a
+/// corrupt transfer, which is worth re-fetching).
+async fn download_once(
+    client: &reqwest::Client,
+    chunk: &ChunkMeta,
+) -> Result<Vec<u8>, DownloadError> {
+    let url = &chunk.url;
     let resp = client
         .get(url)
         .send()
@@ -169,7 +190,19 @@ async fn download_once(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, D
     let bytes = resp.bytes().await.map_err(|e| {
         DownloadError::Retryable(anyhow::Error::new(e).context(format!("body from {url}")))
     })?;
-    Ok(bytes.to_vec())
+    let bytes = bytes.to_vec();
+
+    if let Some(expected) = &chunk.sha256 {
+        use sha2::{Digest, Sha256};
+        let got = to_hex(&Sha256::digest(&bytes));
+        if !got.eq_ignore_ascii_case(expected) {
+            return Err(DownloadError::Retryable(anyhow!(
+                "sha256 mismatch for {url}: expected {expected}, got {got} ({} bytes)",
+                bytes.len()
+            )));
+        }
+    }
+    Ok(bytes)
 }
 
 /// Download a chunk, retrying transient failures (transport errors, 408/429,
@@ -181,7 +214,7 @@ pub async fn download(client: &reqwest::Client, chunk: &ChunkMeta) -> Result<Vec
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        match download_once(client, url).await {
+        match download_once(client, chunk).await {
             Ok(bytes) => return Ok(bytes),
             Err(DownloadError::Fatal(e)) => return Err(e),
             Err(DownloadError::Retryable(e)) => {
