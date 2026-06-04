@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use matroid_database_client::{
     build_pipeline, load_metadata, load_v2_manifest, make_client, ChunkMeta, Pipeline,
-    DEFAULT_BATCH_SIZE,
+    DEFAULT_BATCH_SIZE, OBJECT_BASE_URL,
 };
 use std::io::{BufWriter, Write};
 use std::sync::Arc;
@@ -46,7 +46,7 @@ async fn main() -> Result<()> {
 
     let t_meta = std::time::Instant::now();
     let (source_label, meta) = match args.legacy_manifest.as_deref() {
-        Some(url) => (url.to_string(), load_metadata(&client, url).await?),
+        Some(url) => (url.to_string(), load_metadata(&client, url, OBJECT_BASE_URL).await?),
         None => {
             let n = args.n.context("internal: --n required (clap should have caught this)")?;
             let r = args.r.context("internal: --r required (clap should have caught this)")?;

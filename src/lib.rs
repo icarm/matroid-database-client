@@ -43,15 +43,17 @@ pub fn make_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().user_agent(USER_AGENT).build()?)
 }
 
+/// Default base for object downloads: the Worker proxy at `{BASE_URL}/objects`.
+pub const OBJECT_BASE_URL: &str = "https://matroid-enumeration.icarm.workers.dev/objects";
+/// Public R2 bucket base: objects served directly, bypassing the Worker. Use
+/// this for bulk downloads to avoid pinning a Worker invocation per transfer.
+pub const PUBLIC_BUCKET_URL: &str = "https://matroid-enumeration-bucket.icarm.cloud";
+
 /// Convenience: the URL of the legacy n10r05 `metadata.json`.
 pub fn legacy_metadata_url() -> String {
     format!("{BASE_URL}/metadata.json")
 }
 
-/// Load a legacy `metadata.json` from `manifest_url` and expand each entry to
-/// an absolute object URL using [`BASE_URL`] and [`PREFIX`]. The URL is
-/// configurable so the caller can point at the workers.dev endpoint or any
-/// equivalently-shaped legacy index.
 #[derive(Deserialize)]
 struct LegacyEntry {
     chunk_id: u32,
@@ -59,22 +61,28 @@ struct LegacyEntry {
     matroid_count: u64,
 }
 
-/// Sort legacy entries by chunk id and expand each to an absolute object URL.
-fn legacy_to_chunks(mut legacy: Vec<LegacyEntry>) -> Vec<ChunkMeta> {
+/// Sort legacy entries by chunk id and expand each to an object URL of the form
+/// `{object_base}/{PREFIX}/{chunk_id:06}-{hash}`. Pass [`OBJECT_BASE_URL`] to
+/// route through the Worker proxy, or [`PUBLIC_BUCKET_URL`] to download objects
+/// directly from R2.
+fn legacy_to_chunks(mut legacy: Vec<LegacyEntry>, object_base: &str) -> Vec<ChunkMeta> {
     legacy.sort_by_key(|c| c.chunk_id);
     legacy
         .into_iter()
         .map(|c| ChunkMeta {
-            url: format!("{}/objects/{}/{:06}-{}", BASE_URL, PREFIX, c.chunk_id, c.hash),
+            url: format!("{}/{}/{:06}-{}", object_base, PREFIX, c.chunk_id, c.hash),
             matroid_count: c.matroid_count,
             sha256: Some(c.hash),
         })
         .collect()
 }
 
+/// Load a legacy `metadata.json` from `manifest_url` and expand each entry to an
+/// object URL under `object_base` (see [`legacy_to_chunks`]).
 pub async fn load_metadata(
     client: &reqwest::Client,
     manifest_url: &str,
+    object_base: &str,
 ) -> Result<Vec<ChunkMeta>> {
     let legacy: Vec<LegacyEntry> = client
         .get(manifest_url)
@@ -86,19 +94,22 @@ pub async fn load_metadata(
         .json()
         .await
         .with_context(|| format!("parse {manifest_url}"))?;
-    Ok(legacy_to_chunks(legacy))
+    Ok(legacy_to_chunks(legacy, object_base))
 }
 
 /// Load a legacy `metadata.json` from a local file instead of fetching it.
 /// Lets a driver download the (large) manifest once and reuse it across many
-/// `rechunk` invocations.
-pub fn load_metadata_from_path(path: &std::path::Path) -> Result<Vec<ChunkMeta>> {
+/// `rechunk` invocations. Object URLs are built under `object_base`.
+pub fn load_metadata_from_path(
+    path: &std::path::Path,
+    object_base: &str,
+) -> Result<Vec<ChunkMeta>> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("open metadata file {}", path.display()))?;
     let reader = std::io::BufReader::new(file);
     let legacy: Vec<LegacyEntry> = serde_json::from_reader(reader)
         .with_context(|| format!("parse metadata file {}", path.display()))?;
-    Ok(legacy_to_chunks(legacy))
+    Ok(legacy_to_chunks(legacy, object_base))
 }
 
 /// Load a v2 `manifest.json` (e.g.

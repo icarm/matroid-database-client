@@ -17,7 +17,7 @@ use futures::stream::{self, StreamExt};
 use matroid_database_client::{
     bits_for, download, legacy_metadata_url, load_metadata, load_metadata_from_path, make_client,
     ChunkMeta, StreamingBitReader, SzXzWriter,
-    PREFIX as DEFAULT_PREFIX,
+    PREFIX as DEFAULT_PREFIX, PUBLIC_BUCKET_URL,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -64,6 +64,13 @@ struct Args {
     /// reuse it across many invocations. Ignored in `--input` mode.
     #[arg(long)]
     metadata_file: Option<PathBuf>,
+    /// Base URL for downloading source objects, fetched as
+    /// `<base>/n10r05/<id>-<hash>`. Defaults to the public R2 bucket (direct,
+    /// bypasses the Worker). Point at the Worker proxy
+    /// (https://matroid-enumeration.icarm.workers.dev/objects) to route through
+    /// it instead. Ignored in `--input` mode.
+    #[arg(long, default_value = PUBLIC_BUCKET_URL)]
+    object_base_url: String,
     /// Output filename prefix. Defaults to `n10r05` (matches the bucket).
     /// Override for other parameter sets (e.g., `--prefix n13r03`).
     #[arg(long, default_value_t = DEFAULT_PREFIX.to_string())]
@@ -474,8 +481,8 @@ async fn run_download(args: Args) -> Result<()> {
 
     let t_meta = std::time::Instant::now();
     let meta = match &args.metadata_file {
-        Some(path) => load_metadata_from_path(path)?,
-        None => load_metadata(&client, &legacy_metadata_url()).await?,
+        Some(path) => load_metadata_from_path(path, &args.object_base_url)?,
+        None => load_metadata(&client, &legacy_metadata_url(), &args.object_base_url).await?,
     };
     let total_matroids: u64 = meta.iter().map(|c| c.matroid_count).sum();
     let total_output_chunks = total_matroids.div_ceil(args.chunk_size);
