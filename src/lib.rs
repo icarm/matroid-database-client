@@ -121,6 +121,26 @@ pub fn load_metadata_from_path(
     Ok(legacy_to_chunks(legacy, object_base))
 }
 
+/// Deserialize a u64 that the manifest may encode as either a JSON number or
+/// a decimal string (newer manifests serialize counts as strings, e.g.
+/// `"count":"100000000"`, since they can exceed JS's safe-integer range).
+fn u64_from_number_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(u64),
+        String(String),
+    }
+    match NumberOrString::deserialize(deserializer)? {
+        NumberOrString::Number(v) => Ok(v),
+        NumberOrString::String(s) => s.parse().map_err(D::Error::custom),
+    }
+}
+
 /// Load a v2 `manifest.json` (e.g.
 /// `https://matroids.icarm.cloud/enumeration/n13r03/manifest.json`).
 /// The manifest already lists absolute chunk URLs in order, so we just
@@ -132,6 +152,7 @@ pub async fn load_v2_manifest(
     #[derive(Deserialize)]
     struct V2Chunk {
         url: String,
+        #[serde(deserialize_with = "u64_from_number_or_string")]
         count: u64,
     }
     #[derive(Deserialize)]
